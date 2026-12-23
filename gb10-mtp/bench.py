@@ -95,10 +95,13 @@ def verify(row, case):
     return draft
 
 
-def chat(container, prompt, count):
-    response = api(container, "/v1/chat/completions", {
+def chat(container, prompt, count, no_thinking=False):
+    body = {
         "model": MODEL, "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0, "max_tokens": count, "stream": False})
+        "temperature": 0, "max_tokens": count, "stream": False}
+    if no_thinking:
+        body["metadata"] = {"enable_thinking": "false"}
+    response = api(container, "/v1/chat/completions", body)
     if not response.get("choices"):
         raise RuntimeError(f"missing completion, error code {response.get('error', {}).get('code')}")
     return response
@@ -188,9 +191,28 @@ def counters(cid):
     return ACCEPT.findall(docker("logs", cid))
 
 
-def measure(cid, case, task, repeat):
+def fingerprint(value):
+    if not value.strip():
+        return None
+    return hashlib.sha256(value.encode()).hexdigest()[:16]
+
+
+def output_stats(choice):
+    msg = choice["message"]
+    content = msg.get("content") or ""
+    reasoning = msg.get("reasoning")
+    if reasoning is None:
+        reasoning = msg.get("reasoning_content") or ""
+    if not isinstance(content, str) or not isinstance(reasoning, str):
+        raise ValueError("expected text-only completion")
+    return dict(content_chars=len(content), reasoning_chars=len(reasoning),
+                content_digest=fingerprint(content), reasoning_digest=fingerprint(reasoning),
+                finish=choice.get("finish_reason"))
+
+
+def measure(cid, case, task, repeat, no_thinking=False):
     before = len(counters(cid))
-    response = chat(cid, f"Trial {repeat}. {TASKS[task]}", 256)
+    response = chat(cid, f"Trial {repeat}. {TASKS[task]}", 256, no_thinking)
     usage = response["usage"]
     tokens = int(usage["completion_tokens"])
     ms = float(usage["timing_token_generation"])
@@ -199,18 +221,23 @@ def measure(cid, case, task, repeat):
     time.sleep(0.25)
     matches = counters(cid)[before:]
     accepted, drafted = map(int, matches[0]) if len(matches) == 1 else (None, None)
-    msg = response["choices"][0]["message"]
-    answer = json.dumps([msg.get("reasoning_content"), msg.get("content")], ensure_ascii=False)
-    return dict(case=case, task=task, repeat=repeat, tokens=tokens, decode_ms=ms,
-                tps=round(tokens*1000/ms, 3), accepted=accepted, drafted=drafted,
-                digest=hashlib.sha256(answer.encode()).hexdigest()[:16])
+    return dict(case=case, task=task, repeat=repeat, no_thinking_requested=no_thinking,
+                tokens=tokens, decode_ms=ms, tps=round(tokens*1000/ms, 3),
+                accepted=accepted, drafted=drafted, **output_stats(response["choices"][0]))
 
 
 def summary(rows):
-    print("case      code     text     chat   median_tps   acceptance   full_runs")
+    baseline = {(r["task"], r["repeat"]): r["content_digest"] for r in rows
+                if r["case"] == "off" and r["content_digest"]}
+    print("case      code     text     chat   median_tps   acceptance   full_runs   visible   matches_off")
     for case in dict.fromkeys(r["case"] for r in rows):
         all_rows = [r for r in rows if r["case"] == case]
-        valid = [r for r in all_rows if r["tokens"] == 256]
+        visible = [r for r in all_rows if r["content_digest"]]
+        pairs = [(r["content_digest"], baseline[r["task"], r["repeat"]]) for r in visible
+                 if (r["task"], r["repeat"]) in baseline and case != "off"]
+        matches = f"{sum(x == y for x, y in pairs)}/{len(pairs)}" if pairs else "n/a"
+        valid = [r for r in all_rows if r["tokens"] == 256 and
+                 (r["content_digest"] or (r["reasoning_digest"] and not r["no_thinking_requested"]))]
         def median(items):
             return f"{statistics.median(items):.2f}" if items else "n/a"
         cells = [median([r["tps"] for r in valid if r["task"] == task]) for task in TASKS]
@@ -219,7 +246,7 @@ def summary(rows):
         ratio = (f"{100*sum(r['accepted'] for r in valid)/total:.1f}%"
                  if total and all(r["drafted"] is not None for r in valid) else "n/a")
         print(f"{case:7}" + "".join(f"{cell:>9}" for cell in cells) +
-              f"{ratio:>14}   {len(valid)}/{len(all_rows)}", flush=True)
+              f"{ratio:>14}   {len(valid)}/{len(all_rows)}        {len(visible)}/{len(all_rows)}       {matches}", flush=True)
 
 
 def main():
@@ -227,6 +254,7 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     parser.add_argument("--rounds", type=int, default=3, choices=range(1, 11))
     parser.add_argument("--run", action="store_true", help="release and restore the idle profile model")
+    parser.add_argument("--no-thinking", action="store_true", help="request enable_thinking=false")
     args = parser.parse_args()
     info = json.loads(docker("inspect", PROFILE))[0]
     mounts = {m["Destination"]: m for m in info["Mounts"]}
@@ -250,14 +278,14 @@ def main():
             checkpoint()
             print("Loading", case, flush=True)
             with trial(image, models, backends, case) as cid:
-                chat(cid, "Explain CUDA scheduling in detail.", 64)
+                chat(cid, "Explain CUDA scheduling in detail.", 64, args.no_thinking)
                 print("Effective", verify(resident(cid), case), flush=True)
                 for repeat in range(args.rounds):
                     tasks = list(TASKS)
                     shift = repeat % len(tasks)
                     for task in tasks[shift:] + tasks[:shift]:
                         checkpoint()
-                        row = measure(cid, case, task, repeat)
+                        row = measure(cid, case, task, repeat, args.no_thinking)
                         if not rows:
                             writer = csv.DictWriter(file, fieldnames=row)
                             writer.writeheader()
@@ -265,6 +293,10 @@ def main():
                         file.flush()
                         rows.append(row)
                         print(row, flush=True)
+                        if not row["content_digest"] and not row["reasoning_digest"]:
+                            raise RuntimeError("empty message, see token count and finish reason in CSV")
+                        if args.no_thinking and row["reasoning_digest"]:
+                            raise RuntimeError("reasoning returned despite --no-thinking, check template support")
             summary(rows)
 
 
