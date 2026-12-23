@@ -1,0 +1,77 @@
+Author: LocalAI contributors
+
+LocalAI: opt in to a fixed-size NemoChonk HC read on GB10.
+
+--- /dev/null
++++ b/ggml/src/ggml-cuda/localai-gb10-read.cuh
+@@ -0,0 +1,50 @@
++#pragma once
++
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++static inline bool localai_gb10_read_enabled() {
++    static const bool enabled = [] {
++        const char * value = std::getenv("LLAMA_LOCALAI_GB10_HC_READ");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
++// The generic small-K dispatcher already checked FP32 activations and output,
++// unit inner strides, compatible shapes and singleton batch dimensions.
++static inline bool localai_gb10_read_matches(bool gb10, bool matmul, bool view, const char * name,
++                                              int k, int m, int64_t n,
++                                              int64_t input_stride, int64_t output_stride) {
++    if (!gb10 || !matmul || view || k != 3 || m != 1 || n != 3072 || input_stride != 3 || output_stride != 1) {
++        return false;
++    }
++    if (std::strcmp(name, "hc_head_read.weight") == 0) {
++        return true;
++    }
++    if (std::strncmp(name, "blk.", 4) != 0 || name[4] < '0' || name[4] > '9') {
++        return false;
++    }
++    name += 4;
++    while (*name >= '0' && *name <= '9') {
++        ++name;
++    }
++    return std::strcmp(name, ".hc_attn_read.weight") == 0 ||
++           std::strcmp(name, ".hc_ffn_read.weight") == 0 ||
++           std::strcmp(name, ".hc_moe_read.weight") == 0;
++}
++
++#ifdef __CUDACC__
++static __global__ void localai_gb10_hc_read(const float * __restrict__ x, const float * __restrict__ y,
++                                            float * __restrict__ dst) {
++    const int n = blockIdx.x * blockDim.x + threadIdx.x;
++    // Keep the generic FP32 accumulation order, including contraction under -use_fast_math.
++    float acc = 0.0f;
++#pragma unroll
++    for (int k = 0; k < 3; ++k) {
++        acc += x[k] * y[3*n + k];
++    }
++    dst[n] = acc;
++}
++#endif
+--- a/ggml/src/ggml-cuda/mm-small-k.cu
++++ b/ggml/src/ggml-cuda/mm-small-k.cu
+@@ -2,2 +2,5 @@
+ #include "convert.cuh"
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include "localai-gb10-read.cuh"
++#endif
+
+@@ -84,2 +87,11 @@
+         case GGML_TYPE_F32:
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++            if (localai_gb10_read_enabled() && localai_gb10_read_matches(
++                    ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_GB10,
++                    dst->op == GGML_OP_MUL_MAT, src0->view_src != nullptr, src0->name, K, M, N, s11, sd1)) {
++                localai_gb10_hc_read<<<3072/64, 64, 0, stream>>>((const float *) src0->data, y, d);
++                CUDA_CHECK(cudaGetLastError());
++                return;
++            }
++#endif
+             mul_mat_small_k_cuda((const float *) src0->data, y, d, K, M, N, s01, s11, sd1, stream);

@@ -2,7 +2,7 @@
 
 The backend pins `LLAMA_VERSION` in `Makefile` to llama.cpp commit
 `a1798caa4710c4e0a59bdad63f2e8aae69e1b65f`. Before the build, `prepare.sh`
-applies all 81 patches through `0149-cuda-nvfp4-mmvq-warp-per-row.patch` in filename order.
+applies all 82 patches through `0151-cuda-gb10-hc-read.patch` in filename order.
 If a patch fails to apply, the build stops.
 
 This file is for the maintainer who bumps llama.cpp and has to keep the
@@ -107,6 +107,7 @@ description. `patch` ignores all of it.
 | `0146-cuda-int8-dense-wide.patch` | CUDA, dense projections of a prompt batch that 0122 leaves on MMQ: `attn_qkv`, `attn_gate`, `attn_k`, `attn_v`, the indexer `q_proj` and `k_proj`, and the shared expert (`ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`), block 8 or later, 128 or more columns. The same int8 W8A8 GEMM as 0122. Off when unset on every GPU. `LLAMA_LOCALAI_INT8_DENSE_WIDE=1` (`localai_int8_dense_wide:true`) turns it on for every NVIDIA GPU from Ampere on; `LLAMA_LOCALAI_INT8_DENSE=0` still wins. **Changes the output (mean KL 0.039 at a 4K and 0.053 at a 16K context against the default output; a change of the batch size alone gives 0.040 and 0.053).** Rules below. |
 | `0147-cuda-int8-dense-share-quant.patch` | CUDA, the int8 dense path of 0122 and 0146: a warp-per-token quantiser, the int8 image of an activation kept for the next matmul of the graph that reads the same tensor, a token tile of 64. The output is bit-identical to the output of 0122 and 0146 without it. `LLAMA_LOCALAI_INT8_DENSE_SHARE=0` quantises for every matmul, `LLAMA_LOCALAI_INT8_DENSE_BN=128` restores the 128 tile from 1024 tokens up, `LLAMA_LOCALAI_INT8_DENSE_QUANT=0` restores the block quantiser (all three for tests, not editor switches). Rules below. |
 | `0149-cuda-nvfp4-mmvq-warp-per-row.patch` | CUDA, NVFP4 expert matmul of one token (`MUL_MAT_ID` with `ncols_dst` 1, fused gate/up included): one warp reads one row of an expert matrix, where the upstream block of two or four warps shares a row group, so the weight reads reach more of the memory bandwidth. The sum of every row is added in the same order, so the output is bit-identical. Rows of 2048 columns or less only. Automatic when unset: on for GB10 and Jetson Thor, upstream geometry on every other GPU, the RTX 5090 included. `LLAMA_LOCALAI_NVFP4_MMVQ_GEOM=1` (`localai_nvfp4_mmvq_geom:true`) forces it on, `LLAMA_LOCALAI_NVFP4_MMVQ_GEOM=0` (`localai_nvfp4_mmvq_geom:false`) restores the upstream geometry. Rules below. |
+| `0151-cuda-gb10-hc-read.patch` | Experimental GB10 single-token FP32 projection of three HC streams. Off by default. See the 0151 test procedure below. |
 | `ggml-ext/core/localai-ext-switches.h` | The ggml extension (`ggml-ext/`, our own source files, not a patch) and its first operation `localai.hc.pre`, CUDA, prompt processing (32 tokens or more) of qwen4exp (Qwen4) models whose hyper-connection mix has split `hc_*_down` and `hc_*_inject` tensors (the public NVFP4 file). The model builder emits one node for the norm, the down and inject matmuls, the silu, the gate and the stream mix, in place of the upstream nodes. Output equal to the upstream nodes on GB10 and Jetson Thor (the arithmetic of 0097 and 0117 and the matmul of the MMQ path). Automatic when unset: on for NVIDIA GB10 and Jetson Thor. `LLAMA_LOCALAI_EXT_HC_PRE=0` (`localai_ext_hc_pre:false`) builds the upstream nodes, `LLAMA_LOCALAI_EXT_HC_PRE=1` (`localai_ext_hc_pre:true`) runs it on every NVIDIA GPU. Files with the merged `hc_*_down_inject` tensor keep 0097, 0116 and 0117 unless `LLAMA_LOCALAI_EXT_IMPL=hc.pre:new` asks for the new node. Rules below. |
 | `0144-kv-cache-swa-cache-types.patch` | Carry of ggml-org/llama.cpp#35154 (open, head `e09483ccbf39153b8b8825586cb5d0bf7006d7dc`): `--cache-type-k-swa` and `--cache-type-v-swa` give the sliding-window layers their own K and V cache types (Muse Glimmer 1.5, DeepSeek V4.1). The whole pull request with its tests and docs. **Drop it when the pin contains #35154.** |
 
@@ -134,6 +135,8 @@ switches, `true` requests the kernel and `false` disables it.
 0113 uses the same switch on AMD gfx1151 with a different shape check.
 0114 is on for eligible NVFP4 and Q5_K projections on one NVIDIA GB10, RTX 5090 or RTX PRO 6000 Blackwell.
 0014 also reads `2` from the environment, which the option never writes.
+0151 has no model option. `LLAMA_LOCALAI_GB10_HC_READ=1` enables the backend-only GB10 HC read comparison.
+
 0118 has no model option. `LLAMA_LOCALAI_SKIP_PREFETCH=0` always issues the read-ahead hints of a per-layer embedding table, for A/B tests.
 
 After a load the backend reports what each switch does on the model's
@@ -7500,3 +7503,47 @@ Measured and not carried.
 
 Tests: apply `patches/tests/0149-nvfp4-mmvq-geom-tests.diff` and run
 `test-backend-ops -o MUL_MAT_ID` with `LLAMA_LOCALAI_NVFP4_MMVQ_GEOM=1` and `=0`.
+
+## Rules for 0151 (GB10 three-stream HC read experiment)
+
+The pinned CUDA backend already dispatches these projections to the generic
+small-K kernel. Compare against that kernel with the same compiler flags.
+The candidate specializes the contiguous FP32 read of three streams into
+3072 values and uses 64 threads per block. Keep the three successive
+multiply-adds in order. Check that the GGUF names, small-K dispatcher
+guards and FP32 identity cast still match when updating the pin.
+
+Set `LLAMA_LOCALAI_GB10_HC_READ=1` before starting the backend process.
+Restart with it unset for the control. Confirm the dispatch in a CUDA graph
+node trace by looking for `localai_gb10_hc_read` in place of
+`mul_mat_small_k<float>`. Check greedy outputs and decode latency under
+the same load before drawing conclusions from isolated timings.
+
+For the isolated comparison, run from the backend directory with a patched
+llama.cpp tree. The test consumes 101 finite FP32 triples in little-endian
+order on stdin. Each sample covers 101 independent projections on synthetic
+activations. Positive paired savings favor the candidate.
+
+```bash
+g=llama.cpp/ggml/src/ggml-cuda
+tmp=$(mktemp -d)
+sed -n '/^template <typename T>/,/^}/p' "$g/mm-small-k.cu" | sed '/^}$/q' > "$tmp/generic.cuh"
+nvcc -std=c++17 -arch=sm_121a -O3 -use_fast_math -I"$tmp" -I"$g" patches/tests/0151-gb10-ab.cu -o "$tmp/ab"
+g++ -std=c++17 -I"$g" patches/tests/0151-gb10-read.cpp -o "$tmp/check"
+env -u LLAMA_LOCALAI_GB10_HC_READ "$tmp/check" 0
+LLAMA_LOCALAI_GB10_HC_READ=1 "$tmp/check" 1
+```
+
+From a machine with the NemoChonk I-Quality GGUF, use the
+[standalone weights extractor](https://github.com/FiloSpaTeam/LocalAI/blob/8d6ff544d5eb300fb977343120343f88ccbff1ca/gb10-hc/weights.py).
+Set `GGUF` to the file path and `EXTRACTOR` to the downloaded Python file.
+The extractor reads the 40 attention, 32 FFN, 28 MoE and one head read
+in directory order and writes 1,212 bytes to the pipe.
+
+```bash
+set -o pipefail
+python3 "$EXTRACTOR" "$GGUF" | "$tmp/ab"
+```
+
+All eight seeds must report zero different outputs. Compare the paired
+savings with the variation across runs before testing the full backend.

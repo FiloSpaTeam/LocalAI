@@ -686,6 +686,10 @@ options:
 
 A model with none of these options has every row on **Automatic**.
 
+#### Experimental GB10 HC read
+
+For a single token on NVIDIA GB10, set `LLAMA_LOCALAI_GB10_HC_READ=1` in the llama.cpp backend environment before startup to test a 64-thread kernel for NemoChonk’s contiguous three-stream FP32 reads of width 3072. Restart the backend with the variable unset to restore the default small-K kernel. The variable applies to the whole process.
+
 ### Paste a command
 
 In the **Runtime tuning** section, paste the command in **Paste a llama-server
