@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // nvcc -O3 -std=c++17 -arch=sm_121a read.cu -lcublas -o hc-read
-// Synthetic NemoChonk HC reads only. One graph contains 101 independent projections.
+// NemoChonk HC reads with synthetic activations. One graph contains 101 independent projections.
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <algorithm>
@@ -79,7 +79,33 @@ bool check(Trial &t, const std::vector<float> &w, const std::vector<float> &x,
     return true;
 }
 
-int main() {
+int main(int argc, char **argv) {
+    const bool real = argc == 2 && std::strcmp(argv[1], "--weights") == 0;
+    if (argc != 1 && !real) {
+        fprintf(stderr, "Usage: hc-read [--weights < weights.bin]\n");
+        return 1;
+    }
+    std::vector<float> w(reads*stride), x(count*3), y(count), ref(count);
+    std::mt19937 rng(41);
+    std::uniform_real_distribution<float> dist(-1,1);
+    // Keep the synthetic activation sequence identical in both modes.
+    for (auto &v : w) v = dist(rng);
+    for (auto &v : x) v = dist(rng);
+    if (real) {
+        for (int i = 0; i < reads; ++i) {
+            float *a = w.data() + i*stride;
+            if (fread(a, sizeof(float), 3, stdin) != 3 ||
+                !std::isfinite(a[0]) || !std::isfinite(a[1]) || !std::isfinite(a[2])) {
+                fprintf(stderr, "Invalid weight triple at index %d\n", i);
+                return 1;
+            }
+        }
+        if (fgetc(stdin) != EOF || ferror(stdin)) {
+            fprintf(stderr, "Expected exactly 101 FP32 triples\n");
+            return 1;
+        }
+    }
+    printf("weights=%s activations=synthetic seed=41\n", real ? "GGUF" : "synthetic");
     cudaDeviceProp prop{};
     CUDA(cudaGetDeviceProperties(&prop, 0));
     cudaStream_t stream;
@@ -96,11 +122,6 @@ int main() {
     BLAS(cublasGetVersion(handle, &version));
     printf("GPU=%s cuBLAS=%d reads=%d hidden=%d outputs=%d\n", prop.name, version, reads, hidden, count);
 
-    std::vector<float> w(reads*stride), x(count*3), y(count), ref(count);
-    std::mt19937 rng(41);
-    std::uniform_real_distribution<float> dist(-1,1);
-    for (auto &v : w) v = dist(rng);
-    for (auto &v : x) v = dist(rng);
     float *dw, *dx, *dy;
     CUDA(cudaMalloc(&dw,w.size()*sizeof(float)));
     CUDA(cudaMalloc(&dx,x.size()*sizeof(float)));
