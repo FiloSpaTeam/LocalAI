@@ -1,0 +1,694 @@
+LocalAI: opt-in split payload and scale storage for NemoChonk on GB10.
+
+--- /dev/null
++++ b/ggml/src/ggml-cuda/localai-mxfp4-layout.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++namespace localai_mx {
++constexpr int blocks = 98304;
++constexpr int bytes = 17 * blocks;
++
++inline bool requested() {
++    const char * v = std::getenv("LLAMA_LOCALAI_MXFP4_GB10_REPACK");
++    return v && !std::strcmp(v, "1");
++}
++
++inline bool eligible(int cc, int devices, int64_t k, int64_t rows, int64_t experts, int64_t samples) {
++    return cc == 1210 && devices == 1 && experts == 512 && samples == 1 &&
++           ((k == 768 && rows == 4096) || (k == 4096 && rows == 768));
++}
++
++#ifdef __CUDACC__
++__host__ __device__
++#endif
++constexpr size_t offset(size_t i) {
++    const size_t b = (i % bytes) / 17;
++    return i / bytes * bytes + (i % 17 ? 16*b + i%17 - 1 : 16*blocks + b);
++}
++}
+--- /dev/null
++++ b/ggml/src/ggml-cuda/localai-mxfp4-layout.cuh
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include "localai-mxfp4-layout.h"
++
++bool localai_mx_repacked(const struct ggml_tensor * t);
++
++struct localai_mx_block {
++    const int * q;
++    unsigned char e;
++
++    __device__ __forceinline__ localai_mx_block(const void * data, int index) {
++        const auto * base = (const unsigned char *) data + (index/localai_mx::blocks)*localai_mx::bytes;
++        const int block = index % localai_mx::blocks;
++        q = (const int *) base + 4*block;
++        e = base[16*localai_mx::blocks + block];
++    }
++};
+--- /dev/null
++++ b/ggml/src/ggml-cuda/localai-mxfp4-buffer.cuh
+@@ -0,0 +1,114 @@
++#pragma once
++
++#include "localai-mxfp4-layout.cuh"
++#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
++bool localai_mx_repacked(const ggml_tensor *) { return false; }
++#else
++#include "localai-mxfp4-gb10.h"
++#include "mm.cuh"
++
++// Public transfers use GGUF byte offsets, including partial loader writes.
++// Each byte has a unique destination even across an expert boundary.
++static __global__ void localai_mx_transfer(unsigned char * weights, unsigned char * host_stage,
++        size_t start, size_t count, bool write, unsigned char fill) {
++    const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < count) {
++        auto & byte = weights[localai_mx::offset(start + i)];
++        if (write) {
++            byte = host_stage ? host_stage[i] : fill;
++        } else {
++            host_stage[i] = byte;
++        }
++    }
++}
++
++namespace localai_mx {
++static void transfer(const ggml_tensor * t, void * data, size_t start, size_t size, bool write, unsigned char fill = 0) {
++    GGML_ASSERT(start <= ggml_nbytes(t) && size <= ggml_nbytes(t) - start);
++    if (!size) {
++        return;
++    }
++    ggml_cuda_set_device(0);
++    const size_t chunk = std::min<size_t>(size, 8*1024*1024);
++    unsigned char * stage = nullptr;
++    if (data) {
++        CUDA_CHECK(cudaMalloc(&stage, chunk));
++    }
++    const size_t base = t->view_src ? t->view_offs : 0;
++    auto * weights = (unsigned char *) t->data - base;
++    for (size_t i = 0; i < size; i += chunk) {
++        const size_t n = std::min(chunk, size - i);
++        if (write && data) {
++            CUDA_CHECK(cudaMemcpyAsync(stage, (char *) data + i, n, cudaMemcpyHostToDevice, cudaStreamPerThread));
++        }
++        localai_mx_transfer<<<(n + 255)/256, 256, 0, cudaStreamPerThread>>>(weights, stage, base + start + i, n, write, fill);
++        CUDA_CHECK(cudaGetLastError());
++        if (!write) {
++            CUDA_CHECK(cudaMemcpyAsync((char *) data + i, stage, n, cudaMemcpyDeviceToHost, cudaStreamPerThread));
++        }
++    }
++    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    if (stage) {
++        CUDA_CHECK(cudaFree(stage));
++    }
++}
++
++static void set(ggml_backend_buffer_t, ggml_tensor * t, const void * data, size_t start, size_t size) {
++    transfer(t, const_cast<void *>(data), start, size, true);
++}
++
++static ggml_backend_buffer_t alloc(ggml_backend_buffer_type_t buft, size_t size) {
++    auto * buf = ggml_backend_cuda_buffer_type_alloc_buffer(buft, size);
++    if (!buf) {
++        return nullptr;
++    }
++    // A distinct free callback also excludes the raw CUDA peer-copy fast path.
++    buf->iface.free_buffer = [](ggml_backend_buffer_t b) { ggml_backend_cuda_buffer_free_buffer(b); };
++    buf->iface.set_tensor = set;
++    buf->iface.get_tensor = [](ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t off, size_t n) {
++        transfer(t, data, off, n, false);
++    };
++    buf->iface.memset_tensor = [](ggml_backend_buffer_t, ggml_tensor * t, uint8_t v, size_t off, size_t n) {
++        transfer(t, nullptr, off, n, true, v);
++    };
++    buf->iface.set_tensor_2d = nullptr;
++    buf->iface.get_tensor_2d = nullptr;
++    buf->iface.set_tensor_n = nullptr;
++    buf->iface.get_tensor_n = nullptr;
++    buf->iface.cpy_tensor = nullptr;
++    buf->iface.cpy_tensor_n = nullptr;
++    return buf;
++}
++
++static ggml_backend_buffer_type_t select(ggml_backend_buffer_type_t original, const ggml_tensor * t) {
++    if (!requested() || original != ggml_backend_cuda_buffer_type(0) ||
++        !eligible(ggml_cuda_info().devices[0].cc, ggml_backend_cuda_get_device_count(),
++                  t->ne[0], t->ne[1], t->ne[2], t->ne[3]) ||
++        t->type != GGML_TYPE_MXFP4 || !ggml_is_contiguous(t) || t->view_src) {
++        return original;
++    }
++    if (localai_mxfp4_gb10_enabled()) {
++        static std::once_flag warning;
++        std::call_once(warning, [] { GGML_LOG_WARN("localai_mxfp4_gb10 takes precedence over localai_mxfp4_gb10_repack\n"); });
++        return original;
++    }
++    ggml_cuda_set_device(0);
++    if (!ggml_cuda_should_use_mmq(t->type, GGML_CUDA_CC_GB10, 512, 512)) {
++        return original;
++    }
++    static ggml_backend_cuda_buffer_type_context ctx{0, "CUDA0_MXFP4_GB10"};
++    static ggml_backend_buffer_type type = *original;
++    static std::once_flag init;
++    std::call_once(init, [] {
++        type.context = &ctx;
++        type.iface.alloc_buffer = alloc;
++    });
++    return &type;
++}
++}
++
++bool localai_mx_repacked(const ggml_tensor * t) {
++    const auto * b = t->view_src ? t->view_src->buffer : t->buffer;
++    return b && b->buft->iface.alloc_buffer == localai_mx::alloc;
++}
++#endif
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1506,6 +1506,8 @@
+     return &ggml_backend_cuda_buffer_types[device];
+ }
+
++#include "localai-mxfp4-buffer.cuh"
++
+ // Communication context for multi-GPU AllReduce during tensor parallelism.
+ //
+ // Created once per meta backend instance.  Resources for the selected mode
+@@ -2369,6 +2371,11 @@
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
++    if (localai_mx_repacked(tensor)) {
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++        ggml_backend_tensor_set(tensor, data, offset, size);
++        return;
++    }
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+@@ -2378,6 +2385,11 @@
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
++    if (localai_mx_repacked(tensor)) {
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++        ggml_backend_tensor_get(tensor, data, offset, size);
++        return;
++    }
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+@@ -2388,6 +2400,11 @@
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
++    if (localai_mx_repacked(tensor)) {
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++        ggml_backend_tensor_set_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
++        return;
++    }
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+     CUDA_CHECK(cudaMemcpy2DAsync(
+@@ -2399,6 +2416,11 @@
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
++    if (localai_mx_repacked(tensor)) {
++        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++        ggml_backend_tensor_get_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
++        return;
++    }
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+     CUDA_CHECK(cudaMemcpy2DAsync(
+@@ -2861,7 +2883,7 @@
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     if (node->src[j] != nullptr) {
+                         assert(node->src[j]->buffer);
+-                        assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
++                        assert(localai_mx_repacked(node->src[j]) || node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
+                     }
+                 }
+@@ -3578,6 +3600,10 @@
+     for (int i = 0; i < GGML_MAX_SRC; i++) {
+         if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda(op->src[i]->buffer->buft)) {
+             ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)op->src[i]->buffer->buft->context;
++            if (localai_mx_repacked(op->src[i]) &&
++                (i != 0 || op->op != GGML_OP_MUL_MAT_ID || op->src[i]->view_src)) {
++                return false;
++            }
+             if (buft_ctx->device != dev_ctx->device) {
+                 return false;
+             }
+@@ -4391,6 +4417,9 @@
+
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (strcmp(name, "localai_mxfp4_repack_buft") == 0) {
++        return (void *) localai_mx::select;
++    }
+     if (strcmp(name, "ggml_backend_localai_short_mtp") == 0) {
+         return (void *) localai_greedy::supports_short_mtp;
+     }
+--- a/ggml/src/ggml-cuda/localai-patch-report.cu
++++ b/ggml/src/ggml-cuda/localai-patch-report.cu
+@@ -1,3 +1,4 @@
++#include "localai-mxfp4-layout.h"
+ // LocalAI: per-device report of LocalAI's CUDA and HIP patches (see localai-patch-report.cuh).
+
+ #include "common-arch.cuh"
+@@ -154,6 +155,9 @@
+             localai_report_switch(out, first, "localai_mmvq_geom",
+                 info.devices[id].warp_size != 32 ? "not_used" : localai_mmvq_geom_enabled(id) ? "on" : "off");
+
++            localai_report_switch(out, first, "localai_mxfp4_gb10_repack",
++                cc != GGML_CUDA_CC_GB10 || ggml_backend_cuda_get_device_count() != 1 ? "not_used" :
++                localai_mx::requested() && !localai_mxfp4_gb10_enabled() ? "on" : "off");
+             localai_report_switch(out, first, "localai_mxfp4_gb10",
+                 cc != GGML_CUDA_CC_GB10 ? "not_used" : localai_mxfp4_gb10_enabled() ? "on" : "off");
+
+--- a/ggml/src/ggml-cuda/mm.cuh
++++ b/ggml/src/ggml-cuda/mm.cuh
+@@ -30,6 +30,7 @@
+     void * shared_dst = nullptr; // of the type of dst
+     uint32_t shared_stride_col_dst = 0;
+     ggml_type x_bias_type = GGML_TYPE_F32;
++    bool localai_mx_split = false;
+     int localai_pdl_stage = 0; // LocalAI: weights the kernel may read before the PDL wait (0014)
+ };
+
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,3 +1,4 @@
++#include "localai-mxfp4-layout.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+@@ -77,6 +78,21 @@
+     }
+ }
+
++// Keep the reduction and PDL paths identical for both weight layouts.
++template<ggml_type type>
++struct localai_mmvq_dot {
++    bool split;
++
++    __device__ __forceinline__ float operator()(const void * w, const block_q8_1 * y, int b, int iqs) const {
++        if constexpr (type == GGML_TYPE_MXFP4) {
++            return vec_dot_mxfp4_layout(w, y, b, iqs, split);
++        } else {
++            constexpr auto dot = get_vec_dot_q_cuda(type);
++            return dot(w, y, b, iqs);
++        }
++    }
++};
++
+ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
+     switch (type) {
+         case GGML_TYPE_Q1_0:    return VDR_Q1_0_Q8_1_MMVQ;
+@@ -794,7 +810,7 @@
+     constexpr int rows_per_cuda_block = localai_rows > 0 ? localai_rows : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps); // LocalAI
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
++    const localai_mmvq_dot<type> vec_dot_q_cuda{fusion.localai_mx_split};
+
+     const     int tid = warp_size*threadIdx.y + threadIdx.x;
+     const     int row0 = rows_per_cuda_block*blockIdx.x;
+@@ -1129,7 +1145,7 @@
+     constexpr int vdr = get_vdr_mmvq(type);
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
++    const localai_mmvq_dot<type> vec_dot_q_cuda{fusion.localai_mx_split};
+
+     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
+     if (shared_expert) {
+@@ -1791,6 +1807,7 @@
+     }
+
+     // LocalAI: weights the kernel may read before the PDL wait (0014)
++    fusion_local.localai_mx_split = localai_mx_repacked(src0);
+     fusion_local.localai_pdl_stage = (localai_pdl_stage_tensor(src0) ? LOCALAI_PDL_STAGE_X : 0) |
+         (fusion && fusion->gate && localai_pdl_stage_tensor(fusion->gate) ? LOCALAI_PDL_STAGE_GATE : 0) |
+         localai_expert_pf_bits(ids != nullptr, ggml_cuda_get_device()); // LocalAI: with the L2 prefetch of the expert rows (0120)
+--- a/ggml/src/ggml-cuda/localai-mmvq-moe-group.cuh
++++ b/ggml/src/ggml-cuda/localai-mmvq-moe-group.cuh
+@@ -57,7 +57,7 @@
+     constexpr int vdr       = get_vdr_mmvq(type);
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     constexpr int max_cols  = MMVQ_MAX_BATCH_SIZE;
+-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
++    const localai_mmvq_dot<type> vec_dot_q_cuda{fusion.localai_mx_split};
+
+     __shared__ int s_ids[LOCALAI_MOE_GROUP_MAX_ENTRIES];
+
+--- a/ggml/src/ggml-cuda/vecdotq.cuh
++++ b/ggml/src/ggml-cuda/vecdotq.cuh
+@@ -314,8 +314,10 @@
+ #define VDR_MXFP4_Q8_1_MMVQ 2
+ #define VDR_MXFP4_Q8_1_MMQ  4
+
+-static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
+-    const void * __restrict__ vbq, const block_q8_1 * GGML_CUDA_RESTRICT bq8_1, const int & kbx, const int & iqs) {
++#include "localai-mxfp4-layout.cuh"
++
++static __device__ __forceinline__ float vec_dot_mxfp4_layout(
++    const void * __restrict__ vbq, const block_q8_1 * GGML_CUDA_RESTRICT bq8_1, const int & kbx, const int & iqs, bool split) {
+
+     const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
+
+@@ -324,15 +326,20 @@
+     int sumi = 0;
+ #pragma unroll
+     for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+-        const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
++        const int aux_q4 = split ? localai_mx_block(vbq, kbx).q[iqs + l] : get_int_b1(bq4->qs, iqs + l);
+         const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+
+         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+     }
+
+-    const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8_1->ds);
++    const float d = ggml_cuda_e8m0_to_fp32(split ? localai_mx_block(vbq, kbx).e : bq4->e) * 0.5f * __low2float(bq8_1->ds);
+     return d * sumi;
++}
++
++static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
++    const void * __restrict__ vbq, const block_q8_1 * GGML_CUDA_RESTRICT bq8_1, const int & kbx, const int & iqs) {
++    return vec_dot_mxfp4_layout(vbq, bq8_1, kbx, iqs, false);
+ }
+
+ #define VDR_NVFP4_Q8_1_MMVQ 4
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1,3 +1,4 @@
++#include "localai-mxfp4-layout.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "mmq-config.cuh"
+@@ -226,11 +227,11 @@
+     if (count <= 32) {
+         mul_mat_q_process_tile<GGML_TYPE_Q5_K, 32, false, false, GGML_PREC_Q8, false>(
+             x, nullptr, weight, by, fixed_ids, dst + row, 0, nullptr, nullptr, GGML_GLU_OP_SWIGLU, 0.0f,
+-            nullptr, nullptr, 2, n, 2048, 127, count, 0, 2, GGML_TYPE_F32);
++            nullptr, nullptr, 2, false, n, 2048, 127, count, 0, 2, GGML_TYPE_F32);
+     } else {
+         mul_mat_q_process_tile<GGML_TYPE_Q5_K, 64, false, false, GGML_PREC_Q8, false>(
+             x, nullptr, weight, by, fixed_ids, dst + row, 0, nullptr, nullptr, GGML_GLU_OP_SWIGLU, 0.0f,
+-            nullptr, nullptr, 2, n, 2048, 127, count, 0, 2, GGML_TYPE_F32);
++            nullptr, nullptr, 2, false, n, 2048, 127, count, 0, 2, GGML_TYPE_F32);
+     }
+ #else
+     GGML_UNUSED_VARS(x, y, ids, tiles, dst, n);
+@@ -250,7 +251,7 @@
+             args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec,
+             args.dst, nullptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
+             (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+-            init_fastdiv_values(blocks), 512, rows, blocks, rows, 512,
++            init_fastdiv_values(blocks), 512, rows, blocks, false, rows, 512,
+             one, one, 512*blocks, 0, 0, one, one, 0, 0, 0, init_fastdiv_values(args.ntj), one, args.type_dst);
+     CUDA_CHECK(cudaGetLastError());
+
+@@ -297,6 +298,7 @@
+     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
+     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
+     ggml_cuda_mm_fusion_args_device fusion_device = {};
++    fusion_device.localai_mx_split = localai_mx_repacked(src0);
+     if (fusion) {
+         GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias);
+         // NVFP4 weight scales (only applied for NVFP4): one value per tensor, or one per expert with ids.
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -529,7 +529,7 @@
+         const int * __restrict__ ids_dst, void * __restrict__ dst, const int64_t offset_dst, float * __restrict__ tmp_fixup,
+         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
+         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
+-        const int stride_row_x, const int ncols_y, const int stride_col_dst,
++        const int stride_row_x, const bool mx_split, const int ncols_y, const int stride_col_dst,
+         const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst, const int first = 0) {
+     GGML_UNUSED(first);
+     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
+@@ -563,7 +563,22 @@
+     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+
+     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+-        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
++        if constexpr (type == GGML_TYPE_MXFP4) {
++            if (mx_split) {
++#if defined(BLACKWELL_MMA_AVAILABLE)
++                if constexpr (prec_src1 == GGML_PREC_Q4) {
++                    ggml_cuda_mmq_load_tiles_mxfp4_fp4<type, J, fallback, true>(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
++                } else
++#endif
++                {
++                    ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback, true>(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
++                }
++            } else {
++                load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
++            }
++        } else {
++            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
++        }
+         {
+             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+ #pragma unroll
+@@ -672,7 +687,7 @@
+         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, void * __restrict__ dst, float * __restrict__ tmp_fixup,
+         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
+         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
+-        const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
++        const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const bool mx_split, const int ncols_y, const int stride_col_dst,
+         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+         const uint3 ntj, const uint3 ntizw, const ggml_type type_dst) {
+@@ -788,7 +803,7 @@
+         constexpr bool fixup = false;
+         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion, direct_pack>
+             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, direct_pack ? 0 : offset_dst, tmp_fixup, y_scale_tile,
+-             glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
++             glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, mx_split, ncols_y, stride_col_dst,
+              tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst, col_low);
+         return;
+     }
+@@ -866,7 +881,7 @@
+         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
+         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
+             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
+-             glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
++             glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, mx_split, ncols_y, stride_col_dst,
+              tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+
+         kbc += blocks_per_ne00.z;
+@@ -934,7 +949,7 @@
+     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
+     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
+         (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
+-         glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
++         glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, mx_split, ncols_y, stride_col_dst,
+          tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+ }
+
+@@ -1137,7 +1152,7 @@
+         mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+-             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
++             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.fusion.localai_mx_split, args.ncols_y, args.nrows_dst,
+              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+              ntj_fd, make_uint3(0, 0, 0), args.type_dst);
+@@ -1169,7 +1184,7 @@
+         mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+-             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
++             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.fusion.localai_mx_split, args.ncols_y, args.nrows_dst,
+              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+              ntj_fd, make_uint3(0, 0, 0), args.type_dst);
+@@ -1227,7 +1242,7 @@
+     kernel<<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+         (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
+          args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+-         blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
++         blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.fusion.localai_mx_split, args.ncols_y, args.nrows_dst,
+          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+          ntj_fd, ntizw_fd, args.type_dst);
+--- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
++++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+@@ -1,3 +1,4 @@
++#include "localai-mxfp4-layout.cuh"
+ #pragma once
+
+ #include "common-float.cuh"
+@@ -1885,7 +1886,7 @@
+
+ // ---------------------------------------------------------------------------------------------
+
+-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4(
++template <ggml_type type, int J, bool fallback, bool split = false> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4(
+         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+     GGML_UNUSED(x_gate);
+
+@@ -1919,7 +1920,7 @@
+
+         const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbx;
+
+-        const int aux_q4 = get_int_b1(bxi->qs, kqsx);
++        const int aux_q4 = split ? localai_mx_block(x, kbx0 + i*stride + kbx).q[kqsx] : get_int_b1(bxi->qs, kqsx);
+         const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+         const int k0 = kbx * (2 * QI_MXFP4) + kqsx;
+
+@@ -1947,14 +1948,14 @@
+         const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbxd;
+
+ #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+-        x_df[i*sram_stride                           + kbxd] = ggml_cuda_e8m0_to_fp32(bxi->e)*0.5f;
+-#else
+-        x_df[i*(MMQ_TILE_NE_K/QI_MXFP4) + i/QI_MXFP4 + kbxd] = ggml_cuda_e8m0_to_fp32(bxi->e)*0.5f;
+-#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+-    }
+-}
+-
+-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_fp4(
++        x_df[i*sram_stride                           + kbxd] = ggml_cuda_e8m0_to_fp32(split ? localai_mx_block(x, kbx0 + i*stride + kbxd).e : bxi->e)*0.5f;
++#else
++        x_df[i*(MMQ_TILE_NE_K/QI_MXFP4) + i/QI_MXFP4 + kbxd] = ggml_cuda_e8m0_to_fp32(split ? localai_mx_block(x, kbx0 + i*stride + kbxd).e : bxi->e)*0.5f;
++#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++    }
++}
++
++template <ggml_type type, int J, bool fallback, bool split = false> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_fp4(
+         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+     GGML_UNUSED(x_gate);
+
+@@ -1987,6 +1988,15 @@
+
+         // quantize_mxfp4_mmq permutes nibbles to match the quantized format
+         const int k0 = kbx * 4;
++        if constexpr (split) {
++            const int index = kbx0 + i*stride + kbx;
++            const localai_mx_block b(x, index);
++            memcpy(x_qs + i*sram_stride + k0, b.q, 16);
++            if (kbx % 2 == 0) {
++                x_sc[i*sram_stride + kbx / 2] = b.e | (localai_mx_block(x, index + 1).e << 8);
++            }
++            continue;
++        }
+         memcpy(x_qs + i*sram_stride + k0, bxi->qs, 16);
+
+         // Load E8M0 scales: pack 2 consecutive scales into one uint32
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1,3 +1,4 @@
++#include "localai-mxfp4-layout.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+@@ -464,7 +465,7 @@
+
+ // Q8_0, IQ4_NL and MXFP4 have a block with its own scale per 32 values.
+ template <ggml_type type, int ncg>
+-static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
++static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4], int split_unit = -1) {
+     const int t = threadIdx.x % 4;
+
+ #pragma unroll
+@@ -486,6 +487,16 @@
+                 hi[r] = v.y;
+                 d[r]  = __half2float(bx->d);
+             } else {
++                if (split_unit >= 0) {
++                    // The stage holds 16 payloads followed by their 16 scales.
++                    const auto * base = (const unsigned char *) x[r] - split_unit*int(sizeof(block_mxfp4))*8;
++                    const int b = split_unit*8 + s;
++                    const int2 v = get_int_from_table_16(((const int *) base)[4*b + t], kvalues_mxfp4);
++                    lo[r] = v.x;
++                    hi[r] = v.y;
++                    d[r] = ggml_cuda_e8m0_to_fp32(base[256 + b])*0.5f;
++                    continue;
++                }
+                 const uint32_t * xw = (const uint32_t *) x[r];
+                 const int byte_off  = s*int(sizeof(block_mxfp4)) + 1 + 4*t;
+                 const int word      = byte_off / 4;
+@@ -741,7 +752,7 @@
+         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
+         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
+         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
+-        const ggml_type type_dst) {
++        const ggml_type type_dst, const bool mx_split) {
+ #if defined(CP_ASYNC_AVAILABLE)
+     constexpr int nwarps    = MMQ_FEW_NWARPS;
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+@@ -806,6 +817,15 @@
+             const int ic = c % nchunks;
+             if (ncopies % warp_size == 0 || c < ncopies) {
+                 const int row = min(row0 + i, nrows_x - 1);
++                if constexpr (type == GGML_TYPE_MXFP4 && has_ids) {
++                    static_assert(nunits_stage == 2 && nchunks == 17);
++                    if (mx_split) {
++                        const int b = (row*nunits + iu0)*8;
++                        const char * src = ic == 16 ? x + 16*localai_mx::blocks + b : x + 16*(b + ic);
++                        cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src);
++                        continue;
++                    }
++                }
+                 const char * src = x + int64_t(row)*stride_row_x + int64_t(iu0)*unit_size;
+                 if constexpr (unaligned) {
+                     const int off = (uintptr_t) src % 16;
+@@ -908,7 +928,11 @@
+                 } else if constexpr (f16_y) {
+                     mmq_few_vec_dot_f8<ncg>(xr, yf[k], sum[m]);
+                 } else {
+-                    mmq_few_vec_dot<type, ncg>(xr, yf[k], sum[m]);
++                    if constexpr (type == GGML_TYPE_MXFP4 && has_ids) {
++                        mmq_few_vec_dot_q8_0_iq4_nl<type, ncg>(xr, yf[k], sum[m], mx_split ? k : -1);
++                    } else {
++                        mmq_few_vec_dot<type, ncg>(xr, yf[k], sum[m]);
++                    }
+                 }
+             }
+             if (has_next) {
+@@ -1357,7 +1381,7 @@
+         (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
+         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/ts_dst),
+         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/ts_dst),
+-        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/ts_dst), x_is_constant, pairs, dst->type);
++        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/ts_dst), x_is_constant, pairs, dst->type, localai_mx_repacked(src0));
+ }
+
+ static int mmq_few_ncg(const int64_t ncols) {
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1436,6 +1436,20 @@
+             }
+         }
+
++        // Only NemoChonk's standalone routed projections have the covered readers.
++        if (tn.arch == LLM_ARCH_NEMOCHONK && is_matmul_weight && op == GGML_OP_MUL_MAT_ID &&
++            (tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS) &&
++            t_meta->type == GGML_TYPE_MXFP4 && hparams.n_expert_used(tn.bid) == 10 && !find_override()) {
++            if (auto * dev = ggml_backend_buft_get_device(buft)) {
++                using selector = ggml_backend_buffer_type_t (*)(ggml_backend_buffer_type_t, const ggml_tensor *);
++                auto select = (selector) ggml_backend_reg_get_proc_address(
++                        ggml_backend_dev_backend_reg(dev), "localai_mxfp4_repack_buft");
++                if (select) {
++                    buft = select(buft, t_meta);
++                }
++            }
++        }
++
+         // avoid using a host buffer when using mmap
+         auto * buft_dev = ggml_backend_buft_get_device(buft);
+         if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {

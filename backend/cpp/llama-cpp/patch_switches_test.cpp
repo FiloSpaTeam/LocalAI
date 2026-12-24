@@ -72,6 +72,7 @@ int main() {
         { "localai_int8_dense_wide",      "LLAMA_LOCALAI_INT8_DENSE_WIDE",      "0146" },
         { "localai_nvfp4_mmvq_geom",      "LLAMA_LOCALAI_NVFP4_MMVQ_GEOM",      "0149" },
         { "localai_mxfp4_gb10",           "LLAMA_LOCALAI_MXFP4_GB10",           "0150" },
+        { "localai_mxfp4_gb10_repack",    "LLAMA_LOCALAI_MXFP4_GB10_REPACK",    "0151" },
     };
     for (const auto & e : expected) {
         const auto * sw = find_patch_switch(e.option);

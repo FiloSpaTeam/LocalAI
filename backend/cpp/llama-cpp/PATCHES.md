@@ -2,7 +2,7 @@
 
 The backend pins `LLAMA_VERSION` in `Makefile` to llama.cpp commit
 `a1798caa4710c4e0a59bdad63f2e8aae69e1b65f`. Before the build, `prepare.sh`
-applies all 82 patches through `0150-cuda-mxfp4-gb10.patch` in filename order.
+applies all 83 patches through `0151-cuda-mxfp4-gb10-repack.patch` in filename order.
 If a patch fails to apply, the build stops.
 
 This file is for the maintainer who bumps llama.cpp and has to keep the
@@ -108,6 +108,7 @@ description. `patch` ignores all of it.
 | `0147-cuda-int8-dense-share-quant.patch` | CUDA, the int8 dense path of 0122 and 0146: a warp-per-token quantiser, the int8 image of an activation kept for the next matmul of the graph that reads the same tensor, a token tile of 64. The output is bit-identical to the output of 0122 and 0146 without it. `LLAMA_LOCALAI_INT8_DENSE_SHARE=0` quantises for every matmul, `LLAMA_LOCALAI_INT8_DENSE_BN=128` restores the 128 tile from 1024 tokens up, `LLAMA_LOCALAI_INT8_DENSE_QUANT=0` restores the block quantiser (all three for tests, not editor switches). Rules below. |
 | `0149-cuda-nvfp4-mmvq-warp-per-row.patch` | CUDA, NVFP4 expert matmul of one token (`MUL_MAT_ID` with `ncols_dst` 1, fused gate/up included): one warp reads one row of an expert matrix, where the upstream block of two or four warps shares a row group, so the weight reads reach more of the memory bandwidth. The sum of every row is added in the same order, so the output is bit-identical. Rows of 2048 columns or less only. Automatic when unset: on for GB10 and Jetson Thor, upstream geometry on every other GPU, the RTX 5090 included. `LLAMA_LOCALAI_NVFP4_MMVQ_GEOM=1` (`localai_nvfp4_mmvq_geom:true`) forces it on, `LLAMA_LOCALAI_NVFP4_MMVQ_GEOM=0` (`localai_nvfp4_mmvq_geom:false`) restores the upstream geometry. Rules below. |
 | `0150-cuda-mxfp4-gb10.patch` | Experimental CUDA single-token MXFP4 expert projections on GB10. Off by default. Enable with `LLAMA_LOCALAI_MXFP4_GB10=1` or `localai_mxfp4_gb10:true`. A different reduction order can change the output. |
+| `0151-cuda-mxfp4-gb10-repack.patch` | Experimental MXFP4 weight layout on one GB10. Off by default. Enable with `LLAMA_LOCALAI_MXFP4_GB10_REPACK=1` or `localai_mxfp4_gb10_repack:true`. Patch 0150 takes precedence. |
 | `ggml-ext/core/localai-ext-switches.h` | The ggml extension (`ggml-ext/`, our own source files, not a patch) and its first operation `localai.hc.pre`, CUDA, prompt processing (32 tokens or more) of qwen4exp (Qwen4) models whose hyper-connection mix has split `hc_*_down` and `hc_*_inject` tensors (the public NVFP4 file). The model builder emits one node for the norm, the down and inject matmuls, the silu, the gate and the stream mix, in place of the upstream nodes. Output equal to the upstream nodes on GB10 and Jetson Thor (the arithmetic of 0097 and 0117 and the matmul of the MMQ path). Automatic when unset: on for NVIDIA GB10 and Jetson Thor. `LLAMA_LOCALAI_EXT_HC_PRE=0` (`localai_ext_hc_pre:false`) builds the upstream nodes, `LLAMA_LOCALAI_EXT_HC_PRE=1` (`localai_ext_hc_pre:true`) runs it on every NVIDIA GPU. Files with the merged `hc_*_down_inject` tensor keep 0097, 0116 and 0117 unless `LLAMA_LOCALAI_EXT_IMPL=hc.pre:new` asks for the new node. Rules below. |
 | `0144-kv-cache-swa-cache-types.patch` | Carry of ggml-org/llama.cpp#35154 (open, head `e09483ccbf39153b8b8825586cb5d0bf7006d7dc`): `--cache-type-k-swa` and `--cache-type-v-swa` give the sliding-window layers their own K and V cache types (Muse Glimmer 1.5, DeepSeek V4.1). The whole pull request with its tests and docs. **Drop it when the pin contains #35154.** |
 
@@ -7536,3 +7537,28 @@ Unset `LLAMA_LOCALAI_MXFP4_GB10` before testing model options. To restore
 the generic kernel, set `localai_mxfp4_gb10:false` and reload. An explicit
 environment value takes precedence, so deployments that set it to 1
 must change it to 0 and restart the backend.
+
+## Rules for 0151 (GB10 MXFP4 weight layout)
+
+The loader selects a dedicated CUDA buffer for contiguous NemoChonk UP and
+DOWN expert weights on one visible GB10 with MMQ support. Explicit placement
+overrides retain their chosen buffer. Each expert stores 98,304 payloads
+followed by their E8M0 bytes. The buffer exposes GGUF offsets for transfers
+and uses up to 8 MiB of temporary device storage per transfer. MMVQ, grouped
+MMVQ, few-row MMQ and Q4/Q8 MMQ read this buffer directly.
+
+Compile `patches/tests/0151-mxfp4-layout.cpp` with C++17 and the patched
+`ggml/src/ggml-cuda` include path. On Spark check for `CUDA0_MXFP4_GB10`
+in the buffer log. Compare with both switches off using identical inputs,
+logits and greedy tokens across prefill, single and concurrent decode,
+and speculative verification. Include CUDA graphs and PDL, record load
+time and peak memory, then repeat after unload. The switch report describes
+device policy. The buffer log confirms placement.
+
+For the paired operator test, link `patches/tests/0151-mxfp4-device.cpp`
+with the patched shared `ggml` and `ggml-base` libraries and pass the
+directory containing the CUDA backend as the only argument. Set
+`LLAMA_LOCALAI_MXFP4_GB10_REPACK=1` and `LLAMA_LOCALAI_MXFP4_GB10=0`.
+Run separate processes with `GGML_CUDA_MMQ_PREC=q4` and `q8`. This test
+allocates both layouts for one projection at a time and compares the
+output bytes for different token counts and expert IDs.

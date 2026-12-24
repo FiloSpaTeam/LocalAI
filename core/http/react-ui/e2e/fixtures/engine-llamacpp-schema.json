@@ -2422,6 +2422,19 @@
       "hardware": "NVIDIA GB10",
       "changes_output": true,
       "quality": "The standalone test matched compact and indexed results across 28 layers with synthetic activations. Output differences against the standard kernel are unmeasured."
+    },
+    {
+      "key": "localai_mxfp4_gb10_repack",
+      "target": "option",
+      "path": "options",
+      "option": "localai_mxfp4_gb10_repack",
+      "type": "bool",
+      "default": "off",
+      "doc": "Experimental MXFP4 weight layout for NemoChonk Nano 95B-A7B on one DGX Spark GPU. Reload to apply. The dedicated GB10 decoding kernel takes precedence.",
+      "group": "localai_patches",
+      "localai_only": true,
+      "env": "LLAMA_LOCALAI_MXFP4_GB10_REPACK",
+      "hardware": "NVIDIA GB10"
     }
   ],
   "groups": [

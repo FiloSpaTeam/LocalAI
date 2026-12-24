@@ -108,8 +108,10 @@ int main() {
         auto report = gb10_report();
         for (const char * state : {"off", "on", "not_used"}) {
             report["devices"][0]["switches"]["localai_mxfp4_gb10"]["state"] = state;
+            report["devices"][0]["switches"]["localai_mxfp4_gb10_repack"]["state"] = state;
             const auto r = build_engine_defaults({{"CUDA0", "CUDA", "NVIDIA GB10", true}}, report, {}, env_of({}));
             EXPECT(state_of(r, "localai_mxfp4_gb10") == state);
+            EXPECT(state_of(r, "localai_mxfp4_gb10_repack") == state);
         }
     }
 

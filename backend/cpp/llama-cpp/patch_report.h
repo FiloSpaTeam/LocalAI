@@ -139,6 +139,7 @@ inline report_rule report_rule_of(const std::string & option) {
         { "localai_int8_dense_wide",     report_rule::cuda           }, // 0146
         { "localai_nvfp4_mmvq_geom",     report_rule::cuda           }, // 0149
         { "localai_mxfp4_gb10",          report_rule::cuda           }, // 0150
+        { "localai_mxfp4_gb10_repack",   report_rule::cuda           }, // 0151
     };
     const auto it = rules.find(option);
     return it == rules.end() ? report_rule::unknown : it->second;

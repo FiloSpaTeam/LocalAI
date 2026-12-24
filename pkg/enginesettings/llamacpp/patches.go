@@ -342,6 +342,11 @@ var PatchSwitches = []PatchSwitch{
 		Quality:       "The standalone test matched compact and indexed results across 28 layers with synthetic activations. Output differences against the standard kernel are unmeasured.",
 		Doc:           "Experimental single-token MXFP4 expert projections on DGX Spark for NemoChonk Nano 95B-A7B. Off by default. A different summation order can change the generated text.",
 	},
+	{
+		Option: "localai_mxfp4_gb10_repack", Env: "LLAMA_LOCALAI_MXFP4_GB10_REPACK",
+		Patch: "0151-cuda-mxfp4-gb10-repack.patch", Default: PatchOff, Hardware: "NVIDIA GB10",
+		Doc: "Experimental MXFP4 weight layout for NemoChonk Nano 95B-A7B on one DGX Spark GPU. Reload to apply. The dedicated GB10 decoding kernel takes precedence.",
+	},
 }
 
 // GroupPatches is the editor section of the patch switches.
